@@ -11,9 +11,22 @@ from fastapi.testclient import TestClient
 
 from courier import queue
 from courier.api import app
+from courier.config import settings
 from courier.db import connect
 from courier.signing import verify
-from courier.worker import deliver
+from courier.worker import claim, deliver, queue_due_events
+
+TEST_DATABASE = "courier_test"
+
+
+def use_test_database(monkeypatch):
+    """Tests get their own database, so they never touch your real events."""
+    with psycopg.connect(settings.database_url, autocommit=True) as conn:
+        found = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (TEST_DATABASE,))
+        if not found.fetchone():
+            conn.execute(f"CREATE DATABASE {TEST_DATABASE}")
+    base = settings.database_url.rsplit("/", 1)[0]
+    monkeypatch.setattr(settings, "database_url", f"{base}/{TEST_DATABASE}")
 
 
 @pytest.fixture
@@ -21,14 +34,15 @@ def api(monkeypatch):
     # A separate queue, so a worker that is already running can't take test events.
     monkeypatch.setattr(queue, "QUEUE", "courier:test")
     try:
-        with connect():
-            pass
+        use_test_database(monkeypatch)
         queue.client.delete(queue.QUEUE)
     except (psycopg.OperationalError, redis.ConnectionError):
         if os.getenv("CI"):
             raise
         pytest.skip("needs the database and Redis: docker compose up -d db redis")
     with TestClient(app) as client:
+        with connect() as conn:
+            conn.execute("TRUNCATE events, endpoints")
         yield client
     queue.client.delete(queue.QUEUE)
 
@@ -106,10 +120,90 @@ def test_receiver_error_is_recorded(api, receiver):
     deliver(queue.pop())
 
     event = api.get(f"/events/{event_id}").json()
-    assert event["status"] == "failed"
+    assert (event["status"], event["attempts"]) == ("pending", 1)
     assert event["last_error"] == "Receiver answered 500"
 
 
 def test_unknown_endpoint_is_refused(api):
     missing = {"id": "00000000-0000-0000-0000-000000000000"}
     assert post_event(api, missing, {}).status_code == 404
+
+
+def skip_time(seconds=3600):
+    """Pretend time has passed by moving every event's times into the past."""
+    with connect() as conn:
+        conn.execute(
+            """
+            UPDATE events SET next_attempt_at = next_attempt_at - make_interval(secs => %(s)s),
+                              queued_at = queued_at - make_interval(secs => %(s)s)
+            """,
+            {"s": seconds},
+        )
+
+
+def test_failed_delivery_is_retried_until_it_works(api, receiver):
+    receiver.reply_with = 500
+    event_id = post_event(api, make_endpoint(api, receiver), {"amount": 10}).json()["id"]
+    deliver(queue.pop())
+    assert queue_due_events() == 0  # It is too early to retry.
+
+    receiver.reply_with = 200
+    skip_time()
+    assert queue_due_events() == 1
+    deliver(queue.pop())
+
+    event = api.get(f"/events/{event_id}").json()
+    assert (event["status"], event["attempts"], event["last_error"]) == ("delivered", 2, None)
+    # Both attempts carry the same id, so the receiver can spot a repeat.
+    assert [headers["Webhook-Id"] for headers, _ in receiver.received] == [event_id] * 2
+
+
+def test_gives_up_after_max_attempts_and_can_be_restarted(api, receiver, monkeypatch):
+    monkeypatch.setattr(settings, "max_attempts", 2)
+    receiver.reply_with = 500
+    event_id = post_event(api, make_endpoint(api, receiver), {"amount": 10}).json()["id"]
+    deliver(queue.pop())
+    skip_time()
+    queue_due_events()
+    deliver(queue.pop())
+    assert api.get(f"/events/{event_id}").json()["status"] == "failed"
+    skip_time()
+    assert queue_due_events() == 0
+
+    receiver.reply_with = 200
+    assert api.post(f"/events/{event_id}/retry").status_code == 202
+    deliver(queue.pop())
+    assert api.get(f"/events/{event_id}").json()["status"] == "delivered"
+    assert api.post(f"/events/{event_id}/retry").status_code == 409
+
+
+def test_event_survives_a_worker_crash(api, receiver):
+    event_id = post_event(api, make_endpoint(api, receiver), {"amount": 10}).json()["id"]
+    claim(queue.pop())  # The worker takes the event, then "crashes" before sending it.
+    assert queue_due_events() == 0
+
+    skip_time()
+    assert queue_due_events() == 1
+    deliver(queue.pop())
+    assert api.get(f"/events/{event_id}").json()["status"] == "delivered"
+
+
+def test_event_is_accepted_while_redis_is_down(api, receiver, monkeypatch):
+    def broken_push(event_id):
+        raise redis.ConnectionError("Redis is down")
+
+    endpoint = make_endpoint(api, receiver)
+    with monkeypatch.context() as broken:
+        broken.setattr(queue, "push", broken_push)
+        assert post_event(api, endpoint, {"amount": 10}).status_code == 202
+
+    skip_time()
+    assert queue_due_events() == 1
+    deliver(queue.pop())
+    assert len(receiver.received) == 1
+
+
+def test_event_queued_twice_is_sent_once(api, receiver):
+    event_id = post_event(api, make_endpoint(api, receiver), {"amount": 10}).json()["id"]
+    assert claim(event_id) is not None
+    assert claim(event_id) is None  # A second worker gets nothing.
