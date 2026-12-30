@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: courier
+      POSTGRES_PASSWORD: courier
+      POSTGRES_DB: courier
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: ["db-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U courier"]
+      interval: 2s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:6380:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 20
+
+  api:
+    build: .
+    environment: &env
+      DATABASE_URL: postgresql://courier:courier@db:5432/courier
+      REDIS_URL: redis://redis:6379/0
+    ports: ["127.0.0.1:8001:8000"]
+    depends_on: &deps
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  worker:
+    build: .
+    command: ["python", "-m", "courier.worker"]
+    environment: *env
+    depends_on: *deps
+    extra_hosts: ["host.docker.internal:host-gateway"]
+
+volumes:
+  db-data:
